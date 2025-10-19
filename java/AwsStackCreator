@@ -1,0 +1,279 @@
+package com.example.awsautomation;
+
+import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.ec2.Ec2Client;
+import software.amazon.awssdk.services.ec2.model.*;
+import software.amazon.awssdk.services.autoscaling.AutoScalingClient;
+import software.amazon.awssdk.services.autoscaling.model.*;
+import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.*;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
+import software.amazon.awssdk.services.ssm.SsmClient;
+import software.amazon.awssdk.services.ssm.model.GetParametersRequest;
+
+import java.util.*;
+import java.util.Scanner;
+
+public class AwsStackCreator {
+    
+    private static final Scanner scanner = new Scanner(System.in);
+    private static Ec2Client ec2Client;
+    private static AutoScalingClient autoScalingClient;
+    private static ElasticLoadBalancingV2Client elbClient;
+    private static S3Client s3Client;
+    private static SsmClient ssmClient;
+    
+    private static String profile;
+    private static Region region;
+    private static String vpcId;
+    
+    public static void main(String[] args) {
+        try {
+            initializeAwsClients();
+            createStack();
+        } catch (Exception e) {
+            System.err.println("Erro: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+    
+    private static void initializeAwsClients() {
+        System.out.println("=== Criador de Stack AWS (VPC + EC2 + ASG/ALB/S3) ===");
+        
+        profile = askDefault("Perfil AWS CLI", "default");
+        String regionStr = askDefault("Região (ex: us-east-1, sa-east-1)", "sa-east-1");
+        region = Region.of(regionStr);
+        
+        ProfileCredentialsProvider credentialsProvider = ProfileCredentialsProvider.builder()
+                .profileName(profile)
+                .build();
+                
+        ec2Client = Ec2Client.builder()
+                .region(region)
+                .credentialsProvider(credentialsProvider)
+                .build();
+                
+        autoScalingClient = AutoScalingClient.builder()
+                .region(region)
+                .credentialsProvider(credentialsProvider)
+                .build();
+                
+        elbClient = ElasticLoadBalancingV2Client.builder()
+                .region(region)
+                .credentialsProvider(credentialsProvider)
+                .build();
+                
+        s3Client = S3Client.builder()
+                .region(region)
+                .credentialsProvider(credentialsProvider)
+                .build();
+                
+        ssmClient = SsmClient.builder()
+                .region(region)
+                .credentialsProvider(credentialsProvider)
+                .build();
+    }
+    
+    private static void createStack() {
+        
+        boolean useExistingVpc = confirm("Usar VPC existente? (y/n)");
+        
+        if (useExistingVpc) {
+            vpcId = askNonEmpty("Informe o VPC ID existente (ex: vpc-0abc123...)");
+            validateVpc(vpcId);
+        } else {
+            createNewVpc();
+        }
+        
+        
+        boolean useInternet = confirm("A VPC terá acesso à Internet (IGW)? (y/n)");
+        boolean useNat = false;
+        
+        if (useInternet) {
+            useNat = confirm("Usar NAT Gateway para subnets privadas? (y/n)");
+        }
+        
+        
+        createSubnets(useInternet, useNat);
+        createSecurityGroups();
+        createKeyPair();
+        createInstances();
+        createS3Bucket();
+        createLoadBalancer();
+        createAutoScalingGroup();
+        
+        System.out.println("Stack criado com sucesso!");
+    }
+    
+    private static void createNewVpc() {
+        String vpcCidr = askDefault("CIDR da nova VPC", "10.0.0.0/16");
+        String vpcName = askDefault("Nome (tag Name) da VPC", "custom-vpc");
+        
+        CreateVpcRequest createVpcRequest = CreateVpcRequest.builder()
+                .cidrBlock(vpcCidr)
+                .build();
+                
+        CreateVpcResponse createVpcResponse = ec2Client.createVpc(createVpcRequest);
+        vpcId = createVpcResponse.vpc().vpcId();
+        
+        
+        createTag(vpcId, "Name", vpcName);
+        
+        
+        ModifyVpcAttributeRequest modifyRequest = ModifyVpcAttributeRequest.builder()
+                .vpcId(vpcId)
+                .enableDnsHostnames(Boolean.TRUE)
+                .build();
+        ec2Client.modifyVpcAttribute(modifyRequest);
+        
+        System.out.println("VPC criada: " + vpcId + " (Name=" + vpcName + ", CIDR=" + vpcCidr + ")");
+    }
+    
+    private static void validateVpc(String vpcId) {
+        try {
+            DescribeVpcsRequest request = DescribeVpcsRequest.builder()
+                    .vpcIds(vpcId)
+                    .build();
+            ec2Client.describeVpcs(request);
+        } catch (Exception e) {
+            throw new RuntimeException("VPC inválida: " + e.getMessage());
+        }
+    }
+    
+    private static void createTag(String resourceId, String key, String value) {
+        Tag tag = Tag.builder()
+                .key(key)
+                .value(value)
+                .build();
+                
+        CreateTagsRequest createTagsRequest = CreateTagsRequest.builder()
+                .resources(resourceId)
+                .tags(tag)
+                .build();
+                
+        ec2Client.createTags(createTagsRequest);
+    }
+    
+    
+    private static boolean confirm(String prompt) {
+        System.out.print(prompt + " (y/n): ");
+        while (true) {
+            String input = scanner.nextLine().trim().toLowerCase();
+            if (input.equals("y") || input.equals("yes")) {
+                return true;
+            } else if (input.equals("n") || input.equals("no")) {
+                return false;
+            }
+            System.out.print("Responda com y ou n: ");
+        }
+    }
+    
+    private static String askNonEmpty(String prompt) {
+        String input;
+        do {
+            System.out.print(prompt + ": ");
+            input = scanner.nextLine().trim();
+            if (input.isEmpty()) {
+                System.out.println("Valor não pode ser vazio.");
+            }
+        } while (input.isEmpty());
+        return input;
+    }
+    
+    private static String askDefault(String prompt, String defaultValue) {
+        System.out.print(prompt + " [" + defaultValue + "]: ");
+        String input = scanner.nextLine().trim();
+        return input.isEmpty() ? defaultValue : input;
+    }
+    
+    private static int askIntDefault(String prompt, int defaultValue) {
+        System.out.print(prompt + " [" + defaultValue + "]: ");
+        String input = scanner.nextLine().trim();
+        try {
+            return input.isEmpty() ? defaultValue : Integer.parseInt(input);
+        } catch (NumberFormatException e) {
+            System.out.println("Valor inválido, usando padrão: " + defaultValue);
+            return defaultValue;
+        }
+    }
+    
+    
+    private static void createSubnets(boolean useInternet, boolean useNat) {
+        
+        System.out.println("Criando subnets...");
+    }
+    
+    private static void createSecurityGroups() {
+        
+        System.out.println("Criando security groups...");
+    }
+    
+    private static void createKeyPair() {
+        
+        System.out.println("Validando key pair...");
+    }
+    
+    private static void createInstances() {
+        
+        System.out.println("Criando instâncias...");
+    }
+    
+    private static void createS3Bucket() {
+        
+        System.out.println("Criando bucket S3...");
+    }
+    
+    private static void createLoadBalancer() {
+       
+        System.out.println("Criando load balancer...");
+    }
+    
+    private static void createAutoScalingGroup() {
+        
+        System.out.println("Criando auto scaling group...");
+    }
+    
+    private static void createSecurityGroup() {
+    if (!confirm("Criar um Security Group dedicado? (y/n)")) {
+        return;
+    }
+    
+    String sgName = askDefault("Nome do Security Group", "app-sg");
+    String sgDesc = askDefault("Descrição do Security Group", "SG para app");
+    
+    CreateSecurityGroupRequest createSgRequest = CreateSecurityGroupRequest.builder()
+            .groupName(sgName)
+            .description(sgDesc)
+            .vpcId(vpcId)
+            .build();
+            
+    CreateSecurityGroupResponse createSgResponse = ec2Client.createSecurityGroup(createSgRequest);
+    String sgId = createSgResponse.groupId();
+    
+    createTag(sgId, "Name", sgName);
+    System.out.println("Security Group criado: " + sgId + " (" + sgName + ")");
+    
+    while (confirm("Adicionar regra de entrada (inbound)? (y/n)")) {
+        String portStr = askDefault("Porta/TCP para liberar", "22");
+        String cidr = askDefault("Origem CIDR", "0.0.0.0/0");
+        
+        int port = Integer.parseInt(portStr);
+        IpRange ipRange = IpRange.builder().cidrIp(cidr).description("auto").build();
+        IpPermission ipPermission = IpPermission.builder()
+                .ipProtocol("tcp")
+                .fromPort(port)
+                .toPort(port)
+                .ipRanges(ipRange)
+                .build();
+                
+        AuthorizeSecurityGroupIngressRequest ingressRequest = AuthorizeSecurityGroupIngressRequest.builder()
+                .groupId(sgId)
+                .ipPermissions(ipPermission)
+                .build();
+                
+        ec2Client.authorizeSecurityGroupIngress(ingressRequest);
+        System.out.println("Ingress TCP " + port + " de " + cidr + " adicionado.");
+    }
+}

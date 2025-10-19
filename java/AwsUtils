@@ -1,0 +1,31 @@
+public class AwsUtils {
+    
+    public static List<AvailabilityZone> getAvailableAzs(Ec2Client ec2Client, Region region) {
+        DescribeAvailabilityZonesRequest request = DescribeAvailabilityZonesRequest.builder()
+                .filters(Filter.builder()
+                        .name("state")
+                        .values("available")
+                        .build())
+                .build();
+                
+        DescribeAvailabilityZonesResponse response = ec2Client.describeAvailabilityZones(request);
+        return response.availabilityZones();
+    }
+    
+    public static String getAmiId(SsmClient ssmClient, String choice) {
+        switch (choice) {
+            case "amazon-linux-2":
+                return ssmClient.getParameters(GetParametersRequest.builder()
+                        .names("/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2")
+                        .build())
+                        .parameters().get(0).value();
+            case "debian-12":
+                return ssmClient.getParameters(GetParametersRequest.builder()
+                        .names("/aws/service/debian/release/bookworm/latest/amd64")
+                        .build())
+                        .parameters().get(0).value();
+            default:
+                return choice;
+        }
+    }
+}
